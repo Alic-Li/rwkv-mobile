@@ -1,0 +1,217 @@
+# RWKV7-G1 Quantization & Conversion Matrix
+# Source reference: RWKV-APP/RWKV_APP remote/latest.json (commit eb5afbc303612e5b55769d837fc1a88b08df5adb)
+# Hardware design target:
+#   - Quantization / Export host: 8x AMD Instinct MI250 (512 GB HBM) + 62 GB host RAM (streamed via mmap, zero full-model RAM expansion)
+#   - Final Apple CoreML compilation host: 16 GB macOS running converter/rwkv-coreml/compile.sh
+
+[meta]
+source_repo = "RWKV-APP/RWKV_APP"
+source_commit = "eb5afbc303612e5b55769d837fc1a88b08df5adb"
+default_vocab = "assets/rwkv_vocab_v20230424.txt"
+default_gpus = 8
+mi250_host_ram_gb = 62
+mac_compile_ram_gb = 16
+
+# ==============================================================================
+# 1.5B Models
+# ==============================================================================
+[models."1.5b"]
+description = "RWKV7-G1 1.5B mobile release quantization targets"
+
+[models."1.5b".coreml]
+runner = "mi250_gpu"
+recipe = "direct-int4-lut6-mix"
+state_mode = "tensor"
+decode_compute_units = "cpu-ne"
+prefill_compute_units = "cpu-ne"
+chunks = 2
+kmeans_iters = 100
+mac_compile_required = true
+reference_artifact = "rwkv7-g1k-1.5b-20260930-ctx25600-coreml-direct-int4lut6mix-attout-lut6-tensorstate-compiled-xcode27-cpugpu-control-statefix-20261020.zip"
+
+[models."1.5b".llamacpp]
+runner = "mi250_gpu"
+outtype = "q6_k"
+extra_outtypes = ["q8_0"]
+reference_artifact = "rwkv7-g1k-1.5b-20260930-ctx25600-Q6_K.gguf"
+
+[models."1.5b".webrwkv]
+runner = "mi250_cpu_stream"
+intermediate = "fp16_st"
+target_quant = "NF4"
+target_ext = ".prefab"
+reference_artifact = "rwkv7-g1k-1.5b-20260930-ctx25600-nf4.prefab"
+
+[models."1.5b".mlx]
+runner = "external"
+quantization = "W6"
+notes = "Requires Apple Silicon MLX toolkit (mlx-int6)"
+reference_artifact = "rwkv7-g1k-1.5b-20260930-ctx25600-mlx-int6-swift-configfix.zip"
+
+[models."1.5b".palm]
+runner = "external"
+quantization = "W4"
+notes = "Requires palm-infra offline packer (w4mixg128-bg128)"
+reference_artifact = "rwkv7-g1k-1.5b-20260930-ctx25600-w4mixg128-bg128-r20260930-ctx256.mollm"
+
+[models."1.5b".qnn]
+runner = "external"
+quantization = "W8"
+notes = "Requires Qualcomm QNN SDK 2.42.0 (a16w8)"
+reference_artifact = "rwkv7-g1k-1.5b-20260930-ctx25600-a16w8-8gen3-batch.rmpack"
+
+[models."1.5b".mtk_np9]
+runner = "external"
+quantization = "W8"
+notes = "Requires MediaTek Neuron SDK (MT6993 static-asym-a16w8)"
+reference_artifact = "rwkv7-g1k-1.5b-20260930-ctx25600-MT6993-static-asym-a16w8-sumconvtree-fusev1-splitffnv4.rmpack"
+
+# ==============================================================================
+# 2.9B Models
+# ==============================================================================
+[models."2.9b"]
+description = "RWKV7-G1 2.9B mobile release quantization targets"
+
+[models."2.9b".coreml]
+runner = "mi250_gpu"
+recipe = "direct-int4-lut6-mix"
+state_mode = "tensor"
+decode_compute_units = "cpu-ne"
+prefill_compute_units = "cpu-ne"
+chunks = 4
+kmeans_iters = 100
+mac_compile_required = true
+reference_artifact = "rwkv7-g1k-2.9b-20260930-ctx25600-coreml-direct-int4lut6mix-attout-lut6-tensorstate-compiled-xcode27-cpugpu-control-statefix-20261020.zip"
+
+[models."2.9b".llamacpp]
+runner = "mi250_gpu"
+outtype = "q4_k_m"
+extra_outtypes = ["q6_k", "q8_0"]
+reference_artifact = "rwkv7-g1k-2.9b-20260930-ctx25600-Q4_K_M.gguf"
+
+[models."2.9b".webrwkv]
+runner = "mi250_cpu_stream"
+intermediate = "fp16_st"
+target_quant = "NF4"
+target_ext = ".prefab"
+reference_artifact = "rwkv7-g1k-2.9b-20260930-ctx25600-nf4.prefab"
+
+[models."2.9b".mlx]
+runner = "external"
+quantization = "W6"
+notes = "Requires Apple Silicon MLX toolkit (mlx-int6)"
+reference_artifact = "rwkv7-g1k-2.9b-20260930-ctx25600-mlx-int6-swift-configfix.zip"
+
+[models."2.9b".palm]
+runner = "external"
+quantization = "W4"
+notes = "Requires palm-infra offline packer (w4mixg128-bg128)"
+reference_artifact = "rwkv7-g1k-2.9b-20260930-ctx25600-w4mixg128-bg128-r20260930-ctx256.mollm"
+
+[models."2.9b".qnn]
+runner = "external"
+quantization = "W4"
+notes = "Requires Qualcomm QNN SDK 2.42.0 (a16w4-lpbq-b32)"
+reference_artifact = "rwkv7-g1k-2.9b-20260930-ctx25600-a16w4-lpbq-b32-8elite-batch.rmpack"
+
+[models."2.9b".mtk_np9]
+runner = "external"
+quantization = "W4"
+notes = "Requires MediaTek Neuron SDK (MT6993 static-asym-a16w4-mixed-vsq32t8)"
+reference_artifact = "rwkv7-g1k-2.9b-20260930-ctx25600-MT6993-static-asym-a16w4-mixed-vsq32t8-sumconvtree-fusev1-splitffnv4.rmpack"
+
+# ==============================================================================
+# 7.2B Models
+# ==============================================================================
+[models."7.2b"]
+description = "RWKV7-G1 7.2B mobile release quantization targets"
+
+[models."7.2b".coreml]
+runner = "mi250_gpu"
+recipe = "direct-int4-lut6-mix"
+state_mode = "tensor"
+decode_compute_units = "cpu-gpu"
+prefill_compute_units = "cpu-ne"
+chunks = 8
+kmeans_iters = 100
+mac_compile_required = true
+reference_artifact = "rwkv7-g1k-7.2b-20260930-ctx25600-coreml-direct-int4lut6mix-attout-lut6-tensorstate-decode-cpugpu-compiled-xcode27-cpugpu-control-statefix-20261020.zip"
+
+[models."7.2b".llamacpp]
+runner = "mi250_gpu"
+outtype = "q4_k_m"
+extra_outtypes = ["q6_k"]
+reference_artifact = "rwkv7-g1k-7.2b-20260930-ctx25600-Q4_K_M.gguf"
+
+[models."7.2b".webrwkv]
+runner = "mi250_cpu_stream"
+intermediate = "fp16_st"
+target_quant = "NF4"
+target_ext = ".prefab"
+reference_artifact = "rwkv7-g1k-7.2b-20260930-ctx25600-nf4.prefab"
+
+[models."7.2b".mlx]
+runner = "external"
+quantization = "W6"
+notes = "Requires Apple Silicon MLX toolkit (mlx-int6)"
+reference_artifact = "rwkv7-g1k-7.2b-20260930-ctx25600-mlx-int6-swift-configfix.zip"
+
+[models."7.2b".palm]
+runner = "external"
+quantization = "W4"
+notes = "Requires palm-infra offline packer (w4mixg128-bg128)"
+reference_artifact = "rwkv7-g1k-7.2b-20260930-ctx25600-w4mixg128-bg128-r20260930-ctx256.mollm"
+
+[models."7.2b".qnn]
+runner = "external"
+quantization = "W4"
+notes = "Requires Qualcomm QNN SDK 2.42.0 (a16w4-lpbq-b32)"
+reference_artifact = "rwkv7-g1k-7.2b-20260930-ctx25600-a16w4-lpbq-b32-8gen3.rmpack"
+
+[models."7.2b".mtk_np9]
+runner = "external"
+quantization = "not_ready"
+notes = "7.2B is not ready for NP9 app deployment per MTK_NP9_SUPPORT.md"
+reference_artifact = ""
+
+# ==============================================================================
+# 13.3B Models
+# ==============================================================================
+[models."13.3b"]
+description = "RWKV7-G1 13.3B mobile/desktop release quantization targets"
+
+[models."13.3b".coreml]
+runner = "mi250_gpu"
+recipe = "int4"
+state_mode = "tensor"
+decode_compute_units = "cpu-ne"
+prefill_compute_units = "cpu-ne"
+chunks = 16
+kmeans_iters = 100
+mac_compile_required = true
+reference_artifact = "rwkv7-g1k-13.3b-20260930-ctx25600-coreml-int4-tensorstate-compiled-xcode27-cpugpu-control-statefix-20261020.zip"
+
+[models."13.3b".llamacpp]
+runner = "mi250_gpu"
+outtype = "q4_k_m"
+extra_outtypes = ["q6_k"]
+reference_artifact = "rwkv7-g1k-13.3b-20260930-ctx25600-Q4_K_M.gguf"
+
+[models."13.3b".webrwkv]
+runner = "mi250_cpu_stream"
+intermediate = "fp16_st"
+target_quant = "NF4"
+target_ext = ".prefab"
+reference_artifact = "rwkv7-g1k-13.3b-20260930-ctx25600-nf4.prefab"
+
+[models."13.3b".mlx]
+runner = "external"
+quantization = "W6"
+notes = "Requires Apple Silicon MLX toolkit (mlx-int6)"
+reference_artifact = "rwkv7-g1k-13.3b-20260930-ctx25600-mlx-int6-swift-configfix.zip"
+
+[models."13.3b".palm]
+runner = "external"
+quantization = "W4"
+notes = "Requires palm-infra offline packer (w4mixg128-bg128)"
+reference_artifact = "rwkv7-g1k-13.3b-20260930-ctx25600-w4mixg128-bg128-r20260930-ctx256.mollm"
