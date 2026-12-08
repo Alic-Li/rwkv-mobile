@@ -14,6 +14,7 @@ import concurrent.futures
 import logging
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -162,13 +163,15 @@ def _gpu_quantize_q4_k_chunk(xb: torch.Tensor) -> torch.Tensor:
     sum_x = torch.sum(w * xb, dim=2, keepdim=True)
 
     best_s = torch.where(span > 0.0, span / 15.0, torch.zeros_like(span))
-    best_min = xmin
-    l0 = _round_half_away((15.0 / safe_span) * (xb - xmin)).clamp(0.0, 15.0)
+    best_min = xmin.clone()
+    l0 = _round_half_away((15.0 / safe_span) * (xb - best_min)).clamp(0.0, 15.0)
     best_mad = torch.sum(w * (best_s * l0 + best_min - xb) ** 2, dim=2, keepdim=True)
 
     for is_ in range(21):
-        isc = (-1.0 + 0.1 * is_ + 15.0) / safe_span
-        l_aux = _round_half_away(isc * (xb - xmin)).clamp(0.0, 15.0)
+        cur_span = xmax - best_min
+        safe_cur_span = torch.where(cur_span > 0.0, cur_span, torch.ones_like(cur_span))
+        isc = (-1.0 + 0.1 * is_ + 15.0) / safe_cur_span
+        l_aux = _round_half_away(isc * (xb - best_min)).clamp(0.0, 15.0)
         sum_l = torch.sum(w * l_aux, dim=2, keepdim=True)
         sum_l2 = torch.sum(w * l_aux * l_aux, dim=2, keepdim=True)
         sum_xl = torch.sum(w * xb * l_aux, dim=2, keepdim=True)
@@ -194,17 +197,17 @@ def _gpu_quantize_q4_k_chunk(xb: torch.Tensor) -> torch.Tensor:
     scale = best_s.squeeze(-1)  # (n_blk, 8)
     min_val = (-best_min).clamp(min=0.0).squeeze(-1)  # (n_blk, 8)
 
-    d_f32 = torch.amax(scale, dim=1, keepdim=True) / 63.0
-    dmin_f32 = torch.amax(min_val, dim=1, keepdim=True) / 63.0
-    d_f16 = d_f32.to(torch.float16)
-    dmin_f16 = dmin_f32.to(torch.float16)
+    max_scale = torch.amax(scale, dim=1, keepdim=True)
+    max_min = torch.amax(min_val, dim=1, keepdim=True)
+    inv_scale = torch.where(max_scale > 0.0, 63.0 / max_scale, torch.zeros_like(max_scale))
+    inv_min = torch.where(max_min > 0.0, 63.0 / max_min, torch.zeros_like(max_min))
+    sc = _round_half_away(scale * inv_scale).clamp(0, 63).to(torch.uint8)  # (n_blk, 8)
+    m = _round_half_away(min_val * inv_min).clamp(0, 63).to(torch.uint8)  # (n_blk, 8)
+
+    d_f16 = (max_scale / 63.0).to(torch.float16)
+    dmin_f16 = (max_min / 63.0).to(torch.float16)
     d_eff = d_f16.float()
     dmin_eff = dmin_f16.float()
-
-    inv_d = torch.where(d_eff > 0.0, 1.0 / d_eff, torch.zeros_like(d_eff))
-    inv_dm = torch.where(dmin_eff > 0.0, 1.0 / dmin_eff, torch.zeros_like(dmin_eff))
-    sc = _round_half_away(scale * inv_d).clamp(0, 63).to(torch.uint8)  # (n_blk, 8)
-    m = _round_half_away(min_val * inv_dm).clamp(0, 63).to(torch.uint8)  # (n_blk, 8)
 
     eff_s = (d_eff * sc.float()).unsqueeze(-1)
     eff_m = (dmin_eff * m.float()).unsqueeze(-1)
@@ -287,14 +290,7 @@ RWKV_LLAMA_UNQUANTIZED_2D_SUFFIXES = (
 )
 
 
-def _resolve_output_path(model_path: Path, outfile: Path | None, outtype: str) -> Path:
-    if outfile is None:
-        out_path = model_path.with_name(f'{model_path.stem}-{outtype}.gguf')
-    elif outfile.is_dir():
-        out_path = outfile / f'{model_path.stem}-{outtype}.gguf'
-    else:
-        out_path = outfile
-
+def _assert_not_same_file(model_path: Path, out_path: Path) -> None:
     in_resolved = model_path.expanduser().resolve()
     out_resolved = out_path.expanduser().resolve()
     same_target = in_resolved == out_resolved
@@ -305,6 +301,17 @@ def _resolve_output_path(model_path: Path, outfile: Path | None, outtype: str) -
             pass
     if same_target:
         raise ValueError(f'Refusing to overwrite input checkpoint with output path: {out_path}')
+
+
+def _resolve_output_path(model_path: Path, outfile: Path | None, outtype: str) -> Path:
+    if outfile is None:
+        out_path = model_path.with_name(f'{model_path.stem}-{outtype}.gguf')
+    elif outfile.is_dir():
+        out_path = outfile / f'{model_path.stem}-{outtype}.gguf'
+    else:
+        out_path = outfile
+
+    _assert_not_same_file(model_path, out_path)
     return out_path
 
 
@@ -410,7 +417,64 @@ def run_self_test() -> None:
     print(f'  Q4_K: cos={cos4:.6f}, shape={q4_gpu.shape}')
     assert cos4 > 0.99
 
-    # 4. Q4_K regression on constant negative, zero, positive, and mixed sub-blocks
+    # 4. Q4_K parity check vs faithful CPU quantize_row_q4_K_ref (ggml-quants.c)
+    x_q4 = torch.randn(4, 512, device=device, dtype=torch.float32) * 0.25
+    x_q4_np = x_q4.cpu().numpy()
+    deq_q4_gpu = gguf.quants.dequantize(gpu_quantize_q4_k(x_q4), gguf.GGMLQuantizationType.Q4_K)
+    xb_ref = x_q4_np.reshape(-1, 8, 32).astype(np.float32)
+    deq_q4_ref = np.empty_like(xb_ref)
+    for b in range(xb_ref.shape[0]):
+        scales_b = np.zeros(8, dtype=np.float32)
+        mins_b = np.zeros(8, dtype=np.float32)
+        for j in range(8):
+            xv = xb_ref[b, j]
+            av_x = float(np.sqrt(np.mean(xv * xv)))
+            wv = av_x + np.abs(xv)
+            xmin = min(0.0, float(np.min(xv)))
+            xmax = float(np.max(xv))
+            if xmax != xmin:
+                sum_w = float(np.sum(wv))
+                sum_x = float(np.sum(wv * xv))
+                best_s = (xmax - xmin) / 15.0
+                l0 = np.clip(np.rint((15.0 / (xmax - xmin)) * (xv - xmin)), 0.0, 15.0)
+                best_err = float(np.sum(wv * (best_s * l0 + xmin - xv) ** 2))
+                best_m = xmin
+                for is_ in range(21):
+                    isc = (-1.0 + 0.1 * is_ + 15.0) / (xmax - best_m)
+                    laux = np.clip(np.rint(isc * (xv - best_m)), 0.0, 15.0)
+                    sl = float(np.sum(wv * laux))
+                    sl2 = float(np.sum(wv * laux * laux))
+                    sxl = float(np.sum(wv * laux * xv))
+                    det = sum_w * sl2 - sl * sl
+                    if det > 0.0:
+                        ts = (sum_w * sxl - sum_x * sl) / det
+                        tm = (sl2 * sum_x - sl * sxl) / det
+                        if tm > 0.0:
+                            tm = 0.0
+                            ts = sxl / sl2
+                        err = float(np.sum(wv * (ts * laux + tm - xv) ** 2))
+                        if err < best_err:
+                            best_err = err
+                            best_s = ts
+                            best_m = tm
+                scales_b[j] = best_s
+                mins_b[j] = -best_m
+        ms, mm = float(np.max(scales_b)), float(np.max(mins_b))
+        sc_b = np.clip(np.rint(scales_b * (63.0 / ms if ms > 0 else 0.0)), 0, 63)
+        m_b = np.clip(np.rint(mins_b * (63.0 / mm if mm > 0 else 0.0)), 0, 63)
+        df = np.float16(ms / 63.0).astype(np.float32)
+        dmf = np.float16(mm / 63.0).astype(np.float32)
+        es = (df * sc_b)[:, None]
+        em = (dmf * m_b)[:, None]
+        qb = np.clip(np.rint(np.where(es > 0, (xb_ref[b] + em) / np.where(es > 0, es, 1.0), 0.0)), 0, 15)
+        deq_q4_ref[b] = es * qb - em
+    deq_q4_ref = deq_q4_ref.reshape(x_q4_np.shape)
+    sqnr_g = 10.0 * np.log10(np.mean(x_q4_np ** 2) / np.mean((x_q4_np - deq_q4_gpu) ** 2))
+    sqnr_r = 10.0 * np.log10(np.mean(x_q4_np ** 2) / np.mean((x_q4_np - deq_q4_ref) ** 2))
+    print(f'  Q4_K vs ref: gpu={sqnr_g:.4f}dB, ref={sqnr_r:.4f}dB (Δ={sqnr_g - sqnr_r:+.4f}dB)')
+    assert abs(sqnr_g - sqnr_r) < 0.02
+
+    # 5. Q4_K regression on constant negative, zero, positive, and mixed sub-blocks
     neg_const = torch.full((1, 256), -1.0, device=device, dtype=torch.float32)
     deq_neg = gguf.quants.dequantize(gpu_quantize_q4_k(neg_const), gguf.GGMLQuantizationType.Q4_K)
     print(f'  Q4_K neg-const: min={deq_neg.min():.6f}, max={deq_neg.max():.6f}')
@@ -448,7 +512,7 @@ def run_self_test() -> None:
     deq_bf16 = gguf.quants.dequantize(bf16_arr, gguf.GGMLQuantizationType.BF16)
     assert np.array_equal(deq_bf16, bf16_t.float().cpu().numpy())
 
-    # 6. Output path safety checks (.pt, .PTH, .pth, and explicit collision guard)
+    # 7. Output path safety checks (.pt, .PTH, .pth, explicit & post-template collision guard)
     for suf in ('.pt', '.PTH', '.pth'):
         inp = Path(f'/tmp/rwkv_dummy_checkpoint{suf}')
         out = _resolve_output_path(inp, None, 'q4_k_m')
@@ -459,6 +523,25 @@ def run_self_test() -> None:
         pass
     else:
         raise AssertionError('Expected ValueError when --outfile equals input checkpoint')
+
+    with tempfile.TemporaryDirectory() as td:
+        sentinel = b'ORIGINAL_WEIGHTS_SENTINEL'
+        for tmpl_str, expected_name in [
+            ('checkpoint-{FTYPE}.pth', 'checkpoint-Q4_K_M.pth'),
+            ('checkpoint-{ftype}.pth', 'checkpoint-q4_k_m.pth'),
+        ]:
+            inp_file = Path(td) / expected_name
+            inp_file.write_bytes(sentinel)
+            template_out = Path(td) / tmpl_str
+            resolved_before = _resolve_output_path(inp_file, template_out, 'q4_k_m')
+            expanded_after = resolved_before.parent / gguf.fill_templated_filename(resolved_before.name, 'Q4_K_M')
+            try:
+                _assert_not_same_file(inp_file, expanded_after)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f'Expected ValueError when expanded template {tmpl_str} points to {inp_file}')
+            assert inp_file.read_bytes() == sentinel, 'Input checkpoint content mutated on collision!'
 
     print('[SelfTest] PASSED!')
 
@@ -621,6 +704,8 @@ def main() -> None:
         model_instance.gguf_writer.add_tensor(new_name, arr, raw_dtype=actual_qtype)
 
     model_instance.prepare_metadata(vocab_only=False)
+    _assert_not_same_file(args.model, model_instance.fname_out)
+    model_instance.fname_out.parent.mkdir(parents=True, exist_ok=True)
     model_instance.gguf_writer.write_header_to_file(path=model_instance.fname_out)
     model_instance.gguf_writer.write_kv_data_to_file()
     model_instance.gguf_writer.write_tensors_to_file(progress=True)

@@ -61,6 +61,14 @@ OUT_DIR = Path(os.environ.get('RWKV_OUT_DIR', '/home/rwkv/alic-li/rwkv_weights/g
 VOCAB_PATH = REPO_ROOT / 'assets' / 'rwkv_vocab_v20230424.txt'
 LAMBADA_PATH = REPO_ROOT / 'assets' / 'lambada_test_50.txt'
 
+VALID_SIZES = ('1.5b', '2.9b', '7.2b', '13.3b')
+MODEL_SPECS: dict[str, tuple[str, str, bool]] = {
+    '1.5b': ('rwkv7-g1m-1.5b-20261130-ctx65536.pth', 'rwkv7-g1m-1.5b-20261130-ctx65536-Q6_K.gguf', True),
+    '2.9b': ('rwkv7-g1m-2.9b-20261130-ctx65536.pth', 'rwkv7-g1m-2.9b-20261130-ctx65536-Q4_K_M.gguf', False),
+    '7.2b': ('rwkv7-g1m-7.2b-20261130-ctx65536.pth', 'rwkv7-g1m-7.2b-20261130-ctx65536-Q4_K_M.gguf', False),
+    '13.3b': ('rwkv7-g1m-13.3b-20261130-ctx65536.pth', 'rwkv7-g1m-13.3b-20261130-ctx65536-Q4_K_M.gguf', False),
+}
+LERP_COMPONENT_ORDER = ('r', 'w', 'k', 'v', 'a', 'g')
 LAYER0_DUMMY_SUFFIXES = ('.time_mix_v0.weight', '.time_mix_v1.weight', '.time_mix_v2.weight')
 UNQUANTIZED_LORA_SUFFIXES = (
     '.time_mix_v1.weight',
@@ -80,6 +88,20 @@ QTYPE_MIN_THRESHOLDS: dict[str, tuple[float, float]] = {
 }
 
 
+def _parse_sizes(raw: str) -> list[str]:
+    parts = [p.strip().lower() for p in raw.split(',')]
+    if not raw.strip() or any(not p for p in parts):
+        raise ValueError(f'Invalid --sizes argument {raw!r}; expected non-empty comma-separated list from {VALID_SIZES}')
+    unknown = [p for p in parts if p not in MODEL_SPECS]
+    if unknown:
+        raise ValueError(f'Unknown model size(s) in --sizes: {unknown}; valid sizes are {VALID_SIZES}')
+    ordered: list[str] = []
+    for p in parts:
+        if p not in ordered:
+            ordered.append(p)
+    return ordered
+
+
 def _metrics(ref: np.ndarray | torch.Tensor, approx: np.ndarray | torch.Tensor) -> tuple[float, float, float, float]:
     if isinstance(ref, torch.Tensor):
         r = ref.detach().float().cpu().numpy().ravel()
@@ -89,22 +111,37 @@ def _metrics(ref: np.ndarray | torch.Tensor, approx: np.ndarray | torch.Tensor) 
         a = approx.detach().float().cpu().numpy().ravel()
     else:
         a = np.asarray(approx, dtype=np.float32).ravel()
-    diff = r - a
-    max_abs = float(np.max(np.abs(diff)))
-    rmse = float(np.sqrt(np.mean(diff * diff)))
-    sig_pow = float(np.mean(r * r))
-    noise_pow = float(np.mean(diff * diff))
-    r_norm = float(np.linalg.norm(r))
-    a_norm = float(np.linalg.norm(a))
-    if r_norm == 0.0 and a_norm == 0.0:
+    assert r.shape == a.shape, f'Shape mismatch in _metrics: {r.shape} vs {a.shape}'
+
+    n_elems = int(r.size)
+    chunk_elems = 1_048_576
+    max_abs = 0.0
+    sum_r2 = 0.0
+    sum_a2 = 0.0
+    sum_diff2 = 0.0
+    dot_ra = 0.0
+    for start in range(0, n_elems, chunk_elems):
+        end = min(n_elems, start + chunk_elems)
+        rc = np.asarray(r[start:end], dtype=np.float64)
+        ac = np.asarray(a[start:end], dtype=np.float64)
+        dc = rc - ac
+        max_abs = max(max_abs, float(np.max(np.abs(dc))))
+        sum_r2 += float(np.dot(rc, rc))
+        sum_a2 += float(np.dot(ac, ac))
+        sum_diff2 += float(np.dot(dc, dc))
+        dot_ra += float(np.dot(rc, ac))
+
+    rmse = math.sqrt(sum_diff2 / max(n_elems, 1))
+    if sum_r2 == 0.0 and sum_a2 == 0.0:
         cos = 1.0
         sqnr_db = float('inf')
-    elif r_norm == 0.0 or a_norm == 0.0:
+    elif sum_r2 == 0.0 or sum_a2 == 0.0:
         cos = 0.0
-        sqnr_db = 0.0 if sig_pow > 0.0 else float('-inf')
+        sqnr_db = 0.0 if sum_r2 > 0.0 else float('-inf')
     else:
-        cos = float(np.dot(r, a) / (r_norm * a_norm))
-        sqnr_db = 300.0 if noise_pow == 0.0 else 10.0 * math.log10(sig_pow / max(noise_pow, 1e-30))
+        denom = math.sqrt(sum_r2) * math.sqrt(sum_a2)
+        cos = max(-1.0, min(1.0, dot_ra / denom))
+        sqnr_db = 300.0 if sum_diff2 == 0.0 else 10.0 * math.log10(sum_r2 / max(sum_diff2, 1e-300))
     return max_abs, rmse, sqnr_db, cos
 
 
@@ -270,10 +307,103 @@ def _map_gguf_name_to_pth(gname: str) -> tuple[str | None, bool]:
     return None, False
 
 
+def _reconstruct_lerp_fused_ref(sd: dict[str, torch.Tensor], bid: int) -> np.ndarray:
+    """Stack source x_{r,w,k,v,a,g} tensors into exact GGUF time_mix_lerp_fused layout (6, C)."""
+    parts = [sd[f'blocks.{bid}.att.x_{comp}'].float().numpy().reshape(-1) for comp in LERP_COMPONENT_ORDER]
+    return np.stack(parts, axis=0)
+
+
+def _verify_gguf_reader(
+    size: str,
+    gguf_name: str,
+    reader: object,
+    sd: dict[str, torch.Tensor],
+    sample_layers: set[int],
+) -> dict[str, list[tuple[float, float]]]:
+    stats_by_qtype: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    verified_tensors: dict[str, str] = {}
+    is_q4_k_m = 'Q4_K_M' in gguf_name
+
+    for tensor in reader.tensors:  # type: ignore[attr-defined]
+        if tensor.name.endswith(UNQUANTIZED_LORA_SUFFIXES):
+            assert tensor.tensor_type.name in ('BF16', 'F16'), (
+                f'Expected unquantized BF16/F16 for {size} {tensor.name}, got {tensor.tensor_type.name}'
+            )
+        elif tensor.name == 'output.weight':
+            assert tensor.tensor_type.name == 'Q6_K', (
+                f'Expected Q6_K for {size} output.weight, got {tensor.tensor_type.name}'
+            )
+        elif is_q4_k_m and tensor.name.endswith(('time_mix_output.weight', 'channel_mix_value.weight')):
+            assert tensor.tensor_type.name == 'Q4_K', (
+                f'Expected Q4_K (pinned llama.cpp) for {size} {tensor.name}, got {tensor.tensor_type.name}'
+            )
+
+        if tensor.name.startswith('blk.'):
+            bid = int(tensor.name.split('.')[1])
+            if bid not in sample_layers:
+                continue
+            if bid == 0 and tensor.name.endswith(LAYER0_DUMMY_SUFFIXES):
+                continue  # dummy v0/v1/v2 duplicated from a0/a1/a2 in layer 0
+            if tensor.name == f'blk.{bid}.time_mix_lerp_fused.weight':
+                deq = gguf.quants.dequantize(tensor.data, tensor.tensor_type)
+                assert np.all(np.isfinite(deq)), f'Non-finite values in {size} {tensor.name}'
+                ref = _reconstruct_lerp_fused_ref(sd, bid)
+                deq_sq = np.squeeze(deq)
+                assert deq_sq.shape == ref.shape, (
+                    f'Unexpected shape for {size} {tensor.name}: got {deq_sq.shape}, expected {ref.shape}'
+                )
+                _, _, sqnr, cos = _metrics(ref, deq_sq)
+                qt_name = tensor.tensor_type.name
+                min_sqnr, min_cos = QTYPE_MIN_THRESHOLDS.get(qt_name, QTYPE_MIN_THRESHOLDS['F32'])
+                assert sqnr >= min_sqnr and cos >= min_cos, (
+                    f'Accuracy threshold failed for {size} {tensor.name} ({qt_name}): '
+                    f'SQNR={sqnr:.2f}dB (<{min_sqnr}), cos={cos:.6f} (<{min_cos})'
+                )
+                verified_tensors[tensor.name] = qt_name
+                stats_by_qtype[qt_name].append((sqnr, cos))
+                continue
+
+        pth_key, is_lora_t = _map_gguf_name_to_pth(tensor.name)
+        if pth_key is None or pth_key not in sd:
+            continue
+        deq = gguf.quants.dequantize(tensor.data, tensor.tensor_type)
+        assert np.all(np.isfinite(deq)), f'Non-finite values in {size} {tensor.name}'
+        ref = sd[pth_key].float().numpy()
+        if is_lora_t:
+            ref = ref.T
+        ref = np.squeeze(ref)
+        deq = np.squeeze(deq)
+        _, _, sqnr, cos = _metrics(ref, deq)
+        qt_name = tensor.tensor_type.name
+        if qt_name in QTYPE_MIN_THRESHOLDS:
+            min_sqnr, min_cos = QTYPE_MIN_THRESHOLDS[qt_name]
+            assert sqnr >= min_sqnr and cos >= min_cos, (
+                f'Accuracy threshold failed for {size} {tensor.name} ({qt_name}): '
+                f'SQNR={sqnr:.2f}dB (<{min_sqnr}), cos={cos:.6f} (<{min_cos})'
+            )
+        verified_tensors[tensor.name] = qt_name
+        stats_by_qtype[qt_name].append((sqnr, cos))
+
+    required_names = {'token_embd.weight', 'output.weight'}
+    for bid in sample_layers:
+        required_names.update({
+            f'blk.{bid}.time_mix_lerp_fused.weight',
+            f'blk.{bid}.time_mix_receptance.weight',
+            f'blk.{bid}.time_mix_key.weight',
+            f'blk.{bid}.time_mix_value.weight',
+            f'blk.{bid}.time_mix_output.weight',
+            f'blk.{bid}.channel_mix_key.weight',
+            f'blk.{bid}.channel_mix_value.weight',
+        })
+    missing = sorted(required_names - set(verified_tensors.keys()))
+    assert not missing, f'Required GGUF tensors missing/skipped in {size}: {missing[:10]}'
+    return stats_by_qtype
+
+
 def test_b_gguf_weight_accuracy(
     pth_dir: Path | None = None,
     out_dir: Path | None = None,
-    sizes: list[str] | None = None,
+    sizes: list[str] | str | None = None,
 ) -> None:
     print('\n' + '=' * 72)
     print('TEST B: GGUF Weight-Level Reconstruction Accuracy (Actual Exported Files)')
@@ -281,29 +411,31 @@ def test_b_gguf_weight_accuracy(
 
     pth_root = pth_dir if pth_dir is not None else PTH_DIR
     out_root = out_dir if out_dir is not None else OUT_DIR
-    selected_sizes = set(sizes) if sizes is not None else {'1.5b', '2.9b', '7.2b', '13.3b'}
+    if sizes is None:
+        selected_sizes = list(VALID_SIZES)
+    elif isinstance(sizes, str):
+        selected_sizes = _parse_sizes(sizes)
+    else:
+        selected_sizes = _parse_sizes(','.join(sizes))
 
-    # B1. GPU Q8_0 vs official gguf.quants.quantize Q8_0
-    sd_15b = torch.load(os.fspath(pth_root / 'rwkv7-g1m-1.5b-20261130-ctx65536.pth'), map_location='cpu', mmap=True)
-    w_sample = sd_15b['blocks.0.att.receptance.weight'].float()
+    # B1. GPU Q8_0 vs official gguf.quants.quantize Q8_0 on the first selected model's checkpoint
+    b1_size = selected_sizes[0]
+    b1_pth_name, _, _ = MODEL_SPECS[b1_size]
+    sd_b1 = torch.load(os.fspath(pth_root / b1_pth_name), map_location='cpu', mmap=True)
+    w_sample = sd_b1['blocks.0.att.receptance.weight'].float()
     q8_gpu = gpu_quantize_q8_0(w_sample.cuda())
     q8_cpu = gguf.quants.quantize(w_sample.numpy(), gguf.GGMLQuantizationType.Q8_0)
     deq8_gpu = gguf.quants.dequantize(q8_gpu, gguf.GGMLQuantizationType.Q8_0)
     deq8_cpu = gguf.quants.dequantize(q8_cpu, gguf.GGMLQuantizationType.Q8_0)
     diff8, rmse8, sqnr8, cos8 = _metrics(deq8_cpu, deq8_gpu)
-    print(f'[B1] GPU Q8_0 vs CPU gguf.quants.Q8_0 on blocks.0.att.receptance: max_diff={diff8:.2e}, SQNR={sqnr8:.2f}dB, cos={cos8:.6f}')
+    print(f'[B1] GPU Q8_0 vs CPU gguf.quants.Q8_0 on {b1_size} blocks.0.att.receptance: max_diff={diff8:.2e}, SQNR={sqnr8:.2f}dB, cos={cos8:.6f}')
     assert cos8 > 0.99999 and sqnr8 > 35.0
+    del sd_b1
 
     # B2. Verify actual exported GGUFs across selected model sizes
-    specs = [
-        ('1.5b', 'rwkv7-g1m-1.5b-20261130-ctx65536.pth', 'rwkv7-g1m-1.5b-20261130-ctx65536-Q6_K.gguf', True),
-        ('2.9b', 'rwkv7-g1m-2.9b-20261130-ctx65536.pth', 'rwkv7-g1m-2.9b-20261130-ctx65536-Q4_K_M.gguf', False),
-        ('7.2b', 'rwkv7-g1m-7.2b-20261130-ctx65536.pth', 'rwkv7-g1m-7.2b-20261130-ctx65536-Q4_K_M.gguf', False),
-        ('13.3b', 'rwkv7-g1m-13.3b-20261130-ctx65536.pth', 'rwkv7-g1m-13.3b-20261130-ctx65536-Q4_K_M.gguf', False),
-    ]
-    for size, pth_name, gguf_name, check_all in specs:
-        if size not in selected_sizes:
-            continue
+    checked_sizes: list[str] = []
+    for size in selected_sizes:
+        pth_name, gguf_name, check_all = MODEL_SPECS[size]
         sd = torch.load(os.fspath(pth_root / pth_name), map_location='cpu', mmap=True)
         n_layer = max(int(k.split('.')[1]) for k in sd if k.startswith('blocks.')) + 1
         sample_layers = set(range(n_layer)) if check_all else {0, 1, n_layer // 2, n_layer - 1}
@@ -311,62 +443,8 @@ def test_b_gguf_weight_accuracy(
         assert gguf_file.is_file(), f'Missing exported GGUF: {gguf_file}'
         reader = gguf.GGUFReader(str(gguf_file))
 
-        stats_by_qtype: dict[str, list[tuple[float, float]]] = defaultdict(list)
-        verified_tensors: dict[str, str] = {}
-        is_q4_k_m = 'Q4_K_M' in gguf_name
-        for tensor in reader.tensors:
-            if tensor.name.endswith(UNQUANTIZED_LORA_SUFFIXES):
-                assert tensor.tensor_type.name in ('BF16', 'F16'), (
-                    f'Expected unquantized BF16/F16 for {size} {tensor.name}, got {tensor.tensor_type.name}'
-                )
-            elif tensor.name == 'output.weight':
-                assert tensor.tensor_type.name == 'Q6_K', (
-                    f'Expected Q6_K for {size} output.weight, got {tensor.tensor_type.name}'
-                )
-            elif is_q4_k_m and tensor.name.endswith(('time_mix_output.weight', 'channel_mix_value.weight')):
-                assert tensor.tensor_type.name == 'Q4_K', (
-                    f'Expected Q4_K (pinned llama.cpp) for {size} {tensor.name}, got {tensor.tensor_type.name}'
-                )
-
-            if tensor.name.startswith('blk.'):
-                bid = int(tensor.name.split('.')[1])
-                if bid not in sample_layers:
-                    continue
-                if bid == 0 and tensor.name.endswith(LAYER0_DUMMY_SUFFIXES):
-                    continue  # dummy v0/v1/v2 duplicated from a0/a1/a2 in layer 0
-            pth_key, is_lora_t = _map_gguf_name_to_pth(tensor.name)
-            if pth_key is None or pth_key not in sd:
-                continue
-            deq = gguf.quants.dequantize(tensor.data, tensor.tensor_type)
-            assert np.all(np.isfinite(deq)), f'Non-finite values in {size} {tensor.name}'
-            ref = sd[pth_key].float().numpy()
-            if is_lora_t:
-                ref = ref.T
-            ref = np.squeeze(ref)
-            deq = np.squeeze(deq)
-            _, _, sqnr, cos = _metrics(ref, deq)
-            qt_name = tensor.tensor_type.name
-            if qt_name in QTYPE_MIN_THRESHOLDS:
-                min_sqnr, min_cos = QTYPE_MIN_THRESHOLDS[qt_name]
-                assert sqnr >= min_sqnr and cos >= min_cos, (
-                    f'Accuracy threshold failed for {size} {tensor.name} ({qt_name}): '
-                    f'SQNR={sqnr:.2f}dB (<{min_sqnr}), cos={cos:.6f} (<{min_cos})'
-                )
-            verified_tensors[tensor.name] = qt_name
-            stats_by_qtype[qt_name].append((sqnr, cos))
-
-        required_names = {'token_embd.weight', 'output.weight'}
-        for bid in sample_layers:
-            required_names.update({
-                f'blk.{bid}.time_mix_receptance.weight',
-                f'blk.{bid}.time_mix_key.weight',
-                f'blk.{bid}.time_mix_value.weight',
-                f'blk.{bid}.time_mix_output.weight',
-                f'blk.{bid}.channel_mix_key.weight',
-                f'blk.{bid}.channel_mix_value.weight',
-            })
-        missing = sorted(required_names - set(verified_tensors.keys()))
-        assert not missing, f'Required GGUF tensors missing/skipped in {size}: {missing[:10]}'
+        stats_by_qtype = _verify_gguf_reader(size, gguf_name, reader, sd, sample_layers)
+        checked_sizes.append(size)
 
         summary = []
         for qt, vals in sorted(stats_by_qtype.items()):
@@ -377,6 +455,10 @@ def test_b_gguf_weight_accuracy(
             )
         mode_tag = 'all layers' if check_all else f'layers {sorted(sample_layers)}'
         print(f'  [{size:<4} {gguf_name} ({mode_tag})] ' + ' | '.join(summary))
+
+    assert checked_sizes == selected_sizes and len(checked_sizes) > 0, (
+        f'Expected to check GGUFs for {selected_sizes}, checked {checked_sizes}'
+    )
 
     if '13.3b' in selected_sizes:
         # Also verify 13.3B chunk1of16 literal package embedding compression
@@ -600,6 +682,13 @@ def _verify_metrics_edge_cases() -> None:
     _, _, sqnr_zz, cos_zz = _metrics(zeros, zeros)
     assert cos_zz == 1.0 and math.isinf(sqnr_zz), f'Expected (inf, 1.0) for both-zero, got ({sqnr_zz}, {cos_zz})'
 
+    # Large tensor regression (16M elements): FP64 chunked accumulation avoids FP32 dot drift > 1.0.
+    rng = np.random.default_rng(7)
+    r_big = (rng.standard_normal(16_777_216) * 0.02).astype(np.float32)
+    a_big = (r_big + rng.standard_normal(16_777_216) * 3e-4).astype(np.float32)
+    _, _, _, cos_big = _metrics(r_big, a_big)
+    assert 0.999 <= cos_big <= 1.0, f'Large-tensor cosine out of range: {cos_big}'
+
 
 def main() -> None:
     global PTH_DIR, OUT_DIR, VOCAB_PATH, LAMBADA_PATH
@@ -608,15 +697,23 @@ def main() -> None:
     OUT_DIR = args.out_dir.expanduser().resolve()
     VOCAB_PATH = args.vocab.expanduser().resolve()
     LAMBADA_PATH = args.lambada.expanduser().resolve()
-    sizes = [s.strip() for s in args.sizes.split(',') if s.strip()]
+    try:
+        sizes = _parse_sizes(args.sizes)
+    except ValueError as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        sys.exit(2)
 
     _verify_metrics_edge_cases()
 
-    sd_15b = torch.load(os.fspath(PTH_DIR / 'rwkv7-g1m-1.5b-20261130-ctx65536.pth'), map_location='cpu', mmap=True)
+    sd_15b = None
+    if not args.skip_coreml_test or not args.skip_lambada:
+        sd_15b = torch.load(os.fspath(PTH_DIR / 'rwkv7-g1m-1.5b-20261130-ctx65536.pth'), map_location='cpu', mmap=True)
     if not args.skip_coreml_test:
+        assert sd_15b is not None
         test_a_coreml_gpu_vs_cpu(sd_15b)
     test_b_gguf_weight_accuracy(pth_dir=PTH_DIR, out_dir=OUT_DIR, sizes=sizes)
     if not args.skip_lambada:
+        assert sd_15b is not None
         test_c_e2e_lambada50(
             sd_15b,
             out_dir=OUT_DIR,
