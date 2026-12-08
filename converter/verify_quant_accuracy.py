@@ -337,6 +337,10 @@ def _verify_gguf_reader(
             assert tensor.tensor_type.name == 'Q4_K', (
                 f'Expected Q4_K (pinned llama.cpp) for {size} {tensor.name}, got {tensor.tensor_type.name}'
             )
+        elif tensor.name.endswith('.time_mix_lerp_fused.weight'):
+            assert tensor.tensor_type == gguf.GGMLQuantizationType.F32, (
+                f'Expected F32 for {size} {tensor.name}, got {tensor.tensor_type.name}'
+            )
 
         if tensor.name.startswith('blk.'):
             bid = int(tensor.name.split('.')[1])
@@ -345,22 +349,33 @@ def _verify_gguf_reader(
             if bid == 0 and tensor.name.endswith(LAYER0_DUMMY_SUFFIXES):
                 continue  # dummy v0/v1/v2 duplicated from a0/a1/a2 in layer 0
             if tensor.name == f'blk.{bid}.time_mix_lerp_fused.weight':
+                assert tensor.tensor_type == gguf.GGMLQuantizationType.F32, (
+                    f'Expected F32 for {size} {tensor.name}, got {tensor.tensor_type.name}'
+                )
+                ref = _reconstruct_lerp_fused_ref(sd, bid)
+                n_embd = ref.shape[1]
+                expected_gguf_shape = (n_embd, 1, 1, len(LERP_COMPONENT_ORDER))
+                actual_gguf_shape = tuple(int(d) for d in tensor.shape)
+                assert actual_gguf_shape == expected_gguf_shape, (
+                    f'Unexpected GGUF shape for {size} {tensor.name}: '
+                    f'got {actual_gguf_shape}, expected {expected_gguf_shape}'
+                )
                 deq = gguf.quants.dequantize(tensor.data, tensor.tensor_type)
                 assert np.all(np.isfinite(deq)), f'Non-finite values in {size} {tensor.name}'
-                ref = _reconstruct_lerp_fused_ref(sd, bid)
-                deq_sq = np.squeeze(deq)
-                assert deq_sq.shape == ref.shape, (
-                    f'Unexpected shape for {size} {tensor.name}: got {deq_sq.shape}, expected {ref.shape}'
+                expected_deq_shape = (len(LERP_COMPONENT_ORDER), 1, 1, n_embd)
+                assert deq.shape == expected_deq_shape, (
+                    f'Unexpected decoded shape for {size} {tensor.name}: '
+                    f'got {deq.shape}, expected {expected_deq_shape}'
                 )
-                _, _, sqnr, cos = _metrics(ref, deq_sq)
-                qt_name = tensor.tensor_type.name
-                min_sqnr, min_cos = QTYPE_MIN_THRESHOLDS.get(qt_name, QTYPE_MIN_THRESHOLDS['F32'])
+                deq_2d = deq.reshape(len(LERP_COMPONENT_ORDER), n_embd)
+                _, _, sqnr, cos = _metrics(ref, deq_2d)
+                min_sqnr, min_cos = QTYPE_MIN_THRESHOLDS['F32']
                 assert sqnr >= min_sqnr and cos >= min_cos, (
-                    f'Accuracy threshold failed for {size} {tensor.name} ({qt_name}): '
+                    f'Accuracy threshold failed for {size} {tensor.name} (F32): '
                     f'SQNR={sqnr:.2f}dB (<{min_sqnr}), cos={cos:.6f} (<{min_cos})'
                 )
-                verified_tensors[tensor.name] = qt_name
-                stats_by_qtype[qt_name].append((sqnr, cos))
+                verified_tensors[tensor.name] = 'F32'
+                stats_by_qtype['F32'].append((sqnr, cos))
                 continue
 
         pth_key, is_lora_t = _map_gguf_name_to_pth(tensor.name)
