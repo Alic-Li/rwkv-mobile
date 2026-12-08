@@ -667,7 +667,7 @@ def _build_output_names(parser_args: argparse.Namespace) -> tuple[str, list[str]
         elif parser_args.direct_int4_lut6_mix:
             name += '-direct-int4lut6mix-attout-lut6'
         elif parser_args.lut4_mixed:
-            name += '-lut4'
+            name += '-lut4-mixed'
         elif parser_args.int4:
             name += '-int4'
         elif parser_args.int8:
@@ -834,6 +834,18 @@ def _install_fast_find_indices_for_lut(device: str = 'cuda:0') -> None:
     optimize_utils.find_indices_for_lut = fast_find_indices_for_lut
 
 
+def _resolve_lut_group_size(out_ch: int, requested_group_size: int) -> int:
+    """Return requested_group_size if it divides out_ch, otherwise the largest divisor <= requested."""
+    if out_ch <= 0 or requested_group_size <= 0:
+        raise ValueError(f'out_features={out_ch} and group_size={requested_group_size} must be positive')
+    if out_ch % requested_group_size == 0:
+        return requested_group_size
+    for d in range(min(out_ch, requested_group_size), 0, -1):
+        if out_ch % d == 0:
+            return d
+    return 1
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='GPU-parallel CoreML converter for RWKV7 (ROCm/CUDA)')
     parser.add_argument('model', type=Path, help='Path to RWKV .pth file')
@@ -883,7 +895,7 @@ def main() -> None:
 
     print(f'[CoreML-GPU] Using {num_gpus} GPU(s): {[torch.cuda.get_device_name(i) for i in range(num_gpus)]}')
     print(f'[CoreML-GPU] Memory-mapping {parser_args.model} ...')
-    state_dict = torch.load(parser_args.model, map_location='cpu', mmap=True)
+    state_dict = torch.load(os.fspath(parser_args.model), map_location='cpu', mmap=True)
 
     version, n_layer, n_head = check_rwkv_info(state_dict)
     assert version == 7, f'Only RWKV7 is supported, got version {version}'
@@ -915,9 +927,27 @@ def main() -> None:
     if parser_args.att_output_fallback:
         active_omni_map.pop('attn.o_proj.weight_quantizer', None)
     if parser_args.omniquant_parameters is not None:
-        omniquant_params = torch.load(parser_args.omniquant_parameters, map_location='cpu')
+        omniquant_params = torch.load(os.fspath(parser_args.omniquant_parameters), map_location='cpu')
 
     jobs = _build_quant_jobs(n_layer, parser_args, omniquant_params, active_omni_map)
+    adapted_lut_jobs: list[tuple[str, int, int, int]] = []
+    for job in jobs:
+        if job.mode == 'lut':
+            t_shape = state_dict[job.pth_key].shape
+            out_ch = int(t_shape[1] if job.transpose else t_shape[0])
+            eff_gs = _resolve_lut_group_size(out_ch, job.group_size)
+            if eff_gs != job.group_size:
+                adapted_lut_jobs.append((job.module_name, out_ch, job.group_size, eff_gs))
+                job.group_size = eff_gs
+    if adapted_lut_jobs:
+        examples = ', '.join(
+            f'{name}(out={oc}: {req}->{eff})' for name, oc, req, eff in adapted_lut_jobs[:5]
+        )
+        suffix = f' ... (+{len(adapted_lut_jobs) - 5} more)' if len(adapted_lut_jobs) > 5 else ''
+        print(
+            f'[CoreML-GPU] Adapted LUT group_size for {len(adapted_lut_jobs)} module(s) '
+            f'not divisible by requested group_size: {examples}{suffix}'
+        )
     # Sort largest tensors first so greedy GPU assignment balances total work & HBM across 8 GPUs.
     jobs.sort(key=lambda j: state_dict[j.pth_key].numel(), reverse=True)
     gpu_loads = [0] * num_gpus
@@ -1033,6 +1063,23 @@ def main() -> None:
             f.write('direct_int4_granularity: per_channel\n')
             f.write('fallback: lut6\n')
             f.write('att_output_fallback: true\n')
+        elif parser_args.lut4_mixed:
+            f.write('quantization: lut4-mixed\n')
+        elif parser_args.lut8:
+            f.write('quantization: lut8\n')
+        elif parser_args.lut6:
+            f.write('quantization: lut6\n')
+        elif parser_args.lut4:
+            f.write('quantization: lut4\n')
+        elif parser_args.int4:
+            f.write('quantization: int4\n')
+        elif parser_args.int8:
+            f.write('quantization: int8\n')
+        if adapted_lut_jobs:
+            f.write('lut_adaptive_group_size: true\n')
+            f.write(f'lut_adapted_modules: {len(adapted_lut_jobs)}\n')
+            for mod_name, out_ch, req_gs, eff_gs in adapted_lut_jobs:
+                f.write(f'lut_group_size_override.{mod_name}: {eff_gs} # out={out_ch}, requested={req_gs}\n')
 
     boundaries = _compute_chunk_boundaries(n_layer, parser_args.chunks)
     for chunk_idx, (lb, le) in enumerate(boundaries):

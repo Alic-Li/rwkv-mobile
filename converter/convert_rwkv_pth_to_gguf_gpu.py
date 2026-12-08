@@ -162,7 +162,7 @@ def _gpu_quantize_q4_k_chunk(xb: torch.Tensor) -> torch.Tensor:
     sum_x = torch.sum(w * xb, dim=2, keepdim=True)
 
     best_s = torch.where(span > 0.0, span / 15.0, torch.zeros_like(span))
-    best_min = torch.where(span > 0.0, xmin, torch.zeros_like(xmin))
+    best_min = xmin
     l0 = _round_half_away((15.0 / safe_span) * (xb - xmin)).clamp(0.0, 15.0)
     best_mad = torch.sum(w * (best_s * l0 + best_min - xb) ** 2, dim=2, keepdim=True)
 
@@ -251,7 +251,7 @@ def _gpu_quantize_tensor(
     if qtype == gguf.GGMLQuantizationType.F16:
         return data_torch.half().cpu().numpy(), qtype
     if qtype == gguf.GGMLQuantizationType.BF16:
-        arr = data_torch.bfloat16().cpu().view(torch.uint16).numpy()
+        arr = data_torch.bfloat16().contiguous().cpu().view(torch.uint8).numpy()
         return arr, qtype
 
     if data_torch.shape[-1] % 256 != 0 and qtype in (gguf.GGMLQuantizationType.Q4_K, gguf.GGMLQuantizationType.Q6_K):
@@ -277,6 +277,37 @@ def _gpu_quantize_tensor(
         return arr.astype(np.float16), gguf.GGMLQuantizationType.F16
 
 
+RWKV_LLAMA_UNQUANTIZED_2D_SUFFIXES = (
+    'time_mix_v1.weight',
+    'time_mix_v2.weight',
+    'time_mix_a1.weight',
+    'time_mix_a2.weight',
+    'time_mix_g1.weight',
+    'time_mix_g2.weight',
+)
+
+
+def _resolve_output_path(model_path: Path, outfile: Path | None, outtype: str) -> Path:
+    if outfile is None:
+        out_path = model_path.with_name(f'{model_path.stem}-{outtype}.gguf')
+    elif outfile.is_dir():
+        out_path = outfile / f'{model_path.stem}-{outtype}.gguf'
+    else:
+        out_path = outfile
+
+    in_resolved = model_path.expanduser().resolve()
+    out_resolved = out_path.expanduser().resolve()
+    same_target = in_resolved == out_resolved
+    if not same_target and model_path.exists() and out_path.exists():
+        try:
+            same_target = os.path.samefile(model_path, out_path)
+        except OSError:
+            pass
+    if same_target:
+        raise ValueError(f'Refusing to overwrite input checkpoint with output path: {out_path}')
+    return out_path
+
+
 def _select_qtype(
     model_inst: Model,
     name: str,
@@ -284,6 +315,8 @@ def _select_qtype(
     bid: int | None,
     n_dims: int,
     block_count: int,
+    ncols: int,
+    source_dtype: torch.dtype,
 ) -> gguf.GGMLQuantizationType:
     if n_dims <= 1 or new_name.endswith('_norm.weight'):
         return gguf.GGMLQuantizationType.F32
@@ -310,6 +343,16 @@ def _select_qtype(
         return gguf.GGMLQuantizationType.F16
     if ft == gguf.LlamaFileType.MOSTLY_BF16:
         return gguf.GGMLQuantizationType.BF16
+
+    # Match pinned llama.cpp src/llama-quant.cpp tensor_allows_quantization():
+    # small RWKV 2D LoRA tensors (v1/v2/a1/a2/g1/g2) stay unquantized (F16/BF16).
+    if any(new_name.endswith(sfx) for sfx in RWKV_LLAMA_UNQUANTIZED_2D_SUFFIXES):
+        return (
+            gguf.GGMLQuantizationType.F16
+            if source_dtype == torch.float16
+            else gguf.GGMLQuantizationType.BF16
+        )
+
     if ft == gguf.LlamaFileType.MOSTLY_Q8_0:
         return gguf.GGMLQuantizationType.Q8_0
     if ft == gguf.LlamaFileType.MOSTLY_TQ1_0:
@@ -323,16 +366,15 @@ def _select_qtype(
     if ft == gguf.LlamaFileType.MOSTLY_Q6_K:
         return gguf.GGMLQuantizationType.Q6_K
     if ft == gguf.LlamaFileType.MOSTLY_Q4_K_M:
-        # Follow llama.cpp Q4_K_M mixed precision policy:
-        # output head -> Q6_K; edge & every 3rd ffn_down -> Q6_K; even att_output -> Q6_K; rest -> Q4_K.
-        if new_name == 'output.weight' or new_name == 'token_embd.weight':
-            return gguf.GGMLQuantizationType.Q6_K if new_name == 'output.weight' else gguf.GGMLQuantizationType.Q4_K
-        if bid is not None:
-            if new_name.endswith('channel_mix_value.weight'):
-                if bid < block_count // 8 or bid >= 7 * block_count // 8 or (bid - block_count // 8) % 3 == 2:
-                    return gguf.GGMLQuantizationType.Q6_K
-            if new_name.endswith('time_mix_output.weight') and (bid % 2 == 0):
-                return gguf.GGMLQuantizationType.Q6_K
+        # Match pinned llama.cpp (aab68217) llama_tensor_get_type_impl for RWKV7:
+        # output.weight -> Q6_K (or Q8_0 if ncols % 256 != 0); remaining quantizable
+        # RWKV7 weights (token_embd, time_mix_r/k/v/o, channel_mix_k/v) -> Q4_K.
+        if new_name == 'output.weight':
+            return (
+                gguf.GGMLQuantizationType.Q8_0
+                if ncols % 256 != 0
+                else gguf.GGMLQuantizationType.Q6_K
+            )
         return gguf.GGMLQuantizationType.Q4_K
     raise ValueError(f'Unsupported ftype: {ft}')
 
@@ -367,6 +409,57 @@ def run_self_test() -> None:
     cos4 = float(np.sum(x_cpu * deq4_gpu) / (np.linalg.norm(x_cpu) * np.linalg.norm(deq4_gpu)))
     print(f'  Q4_K: cos={cos4:.6f}, shape={q4_gpu.shape}')
     assert cos4 > 0.99
+
+    # 4. Q4_K regression on constant negative, zero, positive, and mixed sub-blocks
+    neg_const = torch.full((1, 256), -1.0, device=device, dtype=torch.float32)
+    deq_neg = gguf.quants.dequantize(gpu_quantize_q4_k(neg_const), gguf.GGMLQuantizationType.Q4_K)
+    print(f'  Q4_K neg-const: min={deq_neg.min():.6f}, max={deq_neg.max():.6f}')
+    assert np.allclose(deq_neg, -1.0, atol=1e-2), f'Negative constant Q4_K failed: {deq_neg[:8]}'
+
+    zero_const = torch.zeros((1, 256), device=device, dtype=torch.float32)
+    deq_zero = gguf.quants.dequantize(gpu_quantize_q4_k(zero_const), gguf.GGMLQuantizationType.Q4_K)
+    assert np.all(deq_zero == 0.0), f'Zero constant Q4_K failed: {deq_zero[:8]}'
+
+    pos_const = torch.full((1, 256), 1.0, device=device, dtype=torch.float32)
+    deq_pos = gguf.quants.dequantize(gpu_quantize_q4_k(pos_const), gguf.GGMLQuantizationType.Q4_K)
+    assert np.allclose(deq_pos, 1.0, atol=1e-2), f'Positive constant Q4_K failed: {deq_pos[:8]}'
+
+    mixed_subblocks = torch.cat([
+        torch.full((1, 32), -1.0, device=device),
+        torch.zeros((1, 32), device=device),
+        torch.full((1, 32), 1.0, device=device),
+        torch.full((1, 32), -0.25, device=device),
+        torch.full((1, 32), 0.5, device=device),
+        torch.full((1, 32), -2.0, device=device),
+        torch.randn((1, 32), device=device) * 0.3,
+        torch.full((1, 32), -0.05, device=device),
+    ], dim=1)
+    deq_mixed = gguf.quants.dequantize(gpu_quantize_q4_k(mixed_subblocks), gguf.GGMLQuantizationType.Q4_K)
+    for sb_idx, expected_val in [(0, -1.0), (1, 0.0), (2, 1.0), (3, -0.25), (4, 0.5), (5, -2.0), (7, -0.05)]:
+        sl = deq_mixed[0, sb_idx * 32 : (sb_idx + 1) * 32]
+        assert np.allclose(sl, expected_val, atol=3e-2), (
+            f'Mixed Q4_K sub-block {sb_idx} expected {expected_val}, got [{sl.min()}, {sl.max()}]'
+        )
+
+    # 5. BF16 packing on non-contiguous transposed LoRA tensor (no torch.uint16 required)
+    bf16_t = torch.randn((2048, 64), dtype=torch.bfloat16).transpose(0, 1)
+    bf16_arr, bf16_qt = _gpu_quantize_tensor(bf16_t, gguf.GGMLQuantizationType.BF16, device)
+    assert bf16_qt == gguf.GGMLQuantizationType.BF16
+    deq_bf16 = gguf.quants.dequantize(bf16_arr, gguf.GGMLQuantizationType.BF16)
+    assert np.array_equal(deq_bf16, bf16_t.float().cpu().numpy())
+
+    # 6. Output path safety checks (.pt, .PTH, .pth, and explicit collision guard)
+    for suf in ('.pt', '.PTH', '.pth'):
+        inp = Path(f'/tmp/rwkv_dummy_checkpoint{suf}')
+        out = _resolve_output_path(inp, None, 'q4_k_m')
+        assert out == Path('/tmp/rwkv_dummy_checkpoint-q4_k_m.gguf') and out != inp
+    try:
+        _resolve_output_path(Path('/tmp/rwkv_dummy_checkpoint.pt'), Path('/tmp/rwkv_dummy_checkpoint.pt'), 'q4_k_m')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Expected ValueError when --outfile equals input checkpoint')
+
     print('[SelfTest] PASSED!')
 
 
@@ -418,11 +511,11 @@ def main() -> None:
         'auto': gguf.LlamaFileType.GUESSED,
     }
 
-    fname_out = args.outfile if args.outfile is not None else Path(str(args.model).replace('.pth', f'-{args.outtype}.gguf'))
+    fname_out = _resolve_output_path(args.model, args.outfile, args.outtype)
     fname_out.parent.mkdir(parents=True, exist_ok=True)
 
     print(f'[GGUF-GPU] Using {num_gpus} GPU(s), memory-mapping {args.model} ...')
-    state_dict = torch.load(args.model, map_location='cpu', mmap=True)
+    state_dict = torch.load(os.fspath(args.model), map_location='cpu', mmap=True)
     version, n_layer, n_head, n_embd, n_vocab = check_rwkv_info(state_dict)
     print(f'[GGUF-GPU] version={version}, n_layer={n_layer}, n_head={n_head}, n_embd={n_embd}, n_vocab={n_vocab}')
 
@@ -476,7 +569,17 @@ def main() -> None:
                     break
             for new_name, mod_tensor in model_instance.modify_tensors(data_torch, name, bid):
                 n_dims = mod_tensor.ndim
-                qtype = _select_qtype(model_instance, name, new_name, bid, n_dims, n_layer)
+                ncols = int(mod_tensor.shape[-1]) if n_dims >= 1 else 0
+                qtype = _select_qtype(
+                    model_instance,
+                    name,
+                    new_name,
+                    bid,
+                    n_dims,
+                    n_layer,
+                    ncols,
+                    data_torch.dtype,
+                )
                 tensor_items.append((idx_counter, new_name, mod_tensor, qtype))
                 idx_counter += 1
 

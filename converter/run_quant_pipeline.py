@@ -46,21 +46,29 @@ def _run_cmd(cmd: list[str], cwd: Path, dry_run: bool) -> None:
 
 def main() -> None:
     args = parse_args()
-    with args.config.open('rb') as f:
+    config_path = args.config.expanduser().resolve()
+    model_path = args.model.expanduser().resolve()
+    out_dir = args.out_dir.expanduser().resolve()
+
+    with config_path.open('rb') as f:
         cfg = tomllib.load(f)
 
     meta = cfg['meta']
     model_cfg = cfg['models'][args.size]
     gpus = args.gpus if args.gpus is not None else int(meta.get('default_gpus', 8))
-    vocab = args.vocab if args.vocab is not None else (REPO_ROOT / meta['default_vocab'])
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    vocab = (
+        args.vocab.expanduser().resolve()
+        if args.vocab is not None
+        else (REPO_ROOT / meta['default_vocab']).resolve()
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.backends.strip().lower() == 'all':
         selected = [k for k in model_cfg.keys() if isinstance(model_cfg[k], dict)]
     else:
         selected = [b.strip() for b in args.backends.split(',') if b.strip()]
 
-    stem = args.model.stem
+    stem = model_path.stem
     coreml_out_subdirs: list[Path] = []
 
     for backend in selected:
@@ -70,14 +78,14 @@ def main() -> None:
         runner = bcfg.get('runner', 'external')
 
         if backend == 'coreml':
-            coreml_parent = args.out_dir / 'coreml'
+            coreml_parent = out_dir / 'coreml'
             coreml_parent.mkdir(parents=True, exist_ok=True)
             recipe = bcfg['recipe']
             recipe_flag = f'--{recipe}'
             cmd = [
                 sys.executable,
                 str(SCRIPT_DIR / 'rwkv-coreml' / 'convert_rwkv_to_coreml_gpu.py'),
-                str(args.model),
+                str(model_path),
                 recipe_flag,
                 '--chunks', str(bcfg['chunks']),
                 '--state-mode', str(bcfg['state_mode']),
@@ -93,14 +101,14 @@ def main() -> None:
             coreml_out_subdirs.append(coreml_parent)
 
         elif backend == 'llamacpp':
-            gguf_dir = args.out_dir / 'llamacpp'
+            gguf_dir = out_dir / 'llamacpp'
             gguf_dir.mkdir(parents=True, exist_ok=True)
             outtype = bcfg['outtype']
             outfile = gguf_dir / f'{stem}-{outtype.upper()}.gguf'
             cmd = [
                 sys.executable,
                 str(SCRIPT_DIR / 'convert_rwkv_pth_to_gguf_gpu.py'),
-                str(args.model),
+                str(model_path),
                 str(vocab),
                 '--outtype', outtype,
                 '--outfile', str(outfile),
@@ -109,13 +117,13 @@ def main() -> None:
             _run_cmd(cmd, SCRIPT_DIR, args.dry_run)
 
         elif backend == 'webrwkv':
-            st_dir = args.out_dir / 'webrwkv'
+            st_dir = out_dir / 'webrwkv'
             st_dir.mkdir(parents=True, exist_ok=True)
             outfile = st_dir / f'{stem}-fp16.st'
             cmd = [
                 sys.executable,
                 str(SCRIPT_DIR / 'convert_rwkv_to_safetensors.py'),
-                '--input', str(args.model),
+                '--input', str(model_path),
                 '--output', str(outfile),
             ]
             _run_cmd(cmd, SCRIPT_DIR, args.dry_run)
@@ -128,7 +136,7 @@ def main() -> None:
 
     if coreml_out_subdirs:
         print('=== Next Step on 16GB Mac (compile .mlpackage -> .mlmodelc) ===')
-        print(f'1. rsync -avP rwkv@100.64.0.35:{coreml_out_subdirs[0]}/ ./coreml_packages/')
+        print(f'1. rsync -avP <remote_host>:{coreml_out_subdirs[0]}/ ./coreml_packages/')
         print('2. For the exported subdirectory: ./converter/rwkv-coreml/compile.sh ./coreml_packages/<model_dir>')
 
 
