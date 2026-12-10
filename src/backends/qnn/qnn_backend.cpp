@@ -720,6 +720,38 @@ int qnn_backend_context::qnn_set_power_config() {
         const QnnHtpPerfInfrastructure_PowerConfig_t *powerConfigsWithoutHMX[] = {&powerConfig, NULL};
         perfInfraErr = perfInfra.setPowerConfig(powerConfigId, powerConfigsWithoutHMX);
     }
+
+    if (envValueIsTruthy(std::getenv("RWKV_QNN_DDR_PERF_MODE"))) {
+        QnnHtpPerfInfrastructure_PowerConfig_t powerConfigDDR;
+        memset(&powerConfigDDR, 0, sizeof(powerConfigDDR));
+        powerConfigDDR.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DDR_PERF_MODE;
+        powerConfigDDR.ddrPerfModeConfig = 1;
+        const QnnHtpPerfInfrastructure_PowerConfig_t *powerConfigsDDR[] = {&powerConfigDDR, NULL};
+        Qnn_ErrorHandle_t ddrErr = perfInfra.setPowerConfig(powerConfigId, powerConfigsDDR);
+        if (ddrErr == QNN_SUCCESS) {
+            LOGI("Enabled QNN HTP DDR performance mode");
+        } else {
+            LOGW("Failed to enable QNN HTP DDR performance mode: %lu", ddrErr);
+        }
+    }
+
+    if (const char* hmxTimeoutEnv = std::getenv("RWKV_QNN_HMX_TIMEOUT_US")) {
+        char* endPtr = nullptr;
+        unsigned long timeoutUs = std::strtoul(hmxTimeoutEnv, &endPtr, 10);
+        if (endPtr != hmxTimeoutEnv && timeoutUs > 0) {
+            QnnHtpPerfInfrastructure_PowerConfig_t powerConfigHmxTimeout;
+            memset(&powerConfigHmxTimeout, 0, sizeof(powerConfigHmxTimeout));
+            powerConfigHmxTimeout.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US;
+            powerConfigHmxTimeout.hmxTimeoutIntervalUsConfig = static_cast<uint32_t>(timeoutUs);
+            const QnnHtpPerfInfrastructure_PowerConfig_t *powerConfigsHmxTimeout[] = {&powerConfigHmxTimeout, NULL};
+            Qnn_ErrorHandle_t hmxTimeoutErr = perfInfra.setPowerConfig(powerConfigId, powerConfigsHmxTimeout);
+            if (hmxTimeoutErr == QNN_SUCCESS) {
+                LOGI("Set QNN HTP HMX timeout interval to %lu us", timeoutUs);
+            } else {
+                LOGW("Failed to set QNN HTP HMX timeout interval (%lu us): %lu", timeoutUs, hmxTimeoutErr);
+            }
+        }
+    }
     return RWKV_SUCCESS;
 }
 
@@ -2708,16 +2740,18 @@ int qnn_backend::create_execute_profile_handle(Qnn_ProfileHandle_t* profileHandl
         return RWKV_ERROR_BACKEND | RWKV_ERROR_INIT;
     }
 
-    QnnProfile_Config_t optraceConfig = QNN_PROFILE_CONFIG_INIT;
-    optraceConfig.option = QNN_PROFILE_CONFIG_OPTION_ENABLE_OPTRACE;
-    optraceConfig.enableOptrace = 1;
-    const QnnProfile_Config_t* configs[] = {&optraceConfig, nullptr};
-    status = qnn.profileSetConfig(*profileHandle, configs);
-    if (status != QNN_SUCCESS) {
-        LOGW("profileSetConfig failed: %u", status);
-        qnn.profileFree(*profileHandle);
-        *profileHandle = nullptr;
-        return RWKV_ERROR_BACKEND | RWKV_ERROR_INIT;
+    if (envValueIsTruthy(std::getenv("RWKV_QNN_PROFILE_OPTRACE"))) {
+        QnnProfile_Config_t optraceConfig = QNN_PROFILE_CONFIG_INIT;
+        optraceConfig.option = QNN_PROFILE_CONFIG_OPTION_ENABLE_OPTRACE;
+        optraceConfig.enableOptrace = 1;
+        const QnnProfile_Config_t* configs[] = {&optraceConfig, nullptr};
+        status = qnn.profileSetConfig(*profileHandle, configs);
+        if (status != QNN_SUCCESS) {
+            LOGW("profileSetConfig failed: %u", status);
+            qnn.profileFree(*profileHandle);
+            *profileHandle = nullptr;
+            return RWKV_ERROR_BACKEND | RWKV_ERROR_INIT;
+        }
     }
 
     return RWKV_SUCCESS;
